@@ -10,6 +10,14 @@ from ultralytics import YOLO
 
 RUNS_DIR = Path(__file__).parent.parent / "yolo" / "runs"
 
+# Things that are not pieces but look like icons (for example the labels on the 3x2 board) can be detected as pieces.
+# DEBUG_DETECTIONS prints, for every detection, how sure the detector and the classifier are, and whether it was kept.
+# Once the numbers of real pieces and of the false ones are known, set the two limits between them. 0.0 = keep all
+# (the original behaviour).
+DEBUG_DETECTIONS = True
+MIN_DETECTION_CONFIDENCE = 0.0
+MIN_CLASS_CONFIDENCE = 0.0
+
 
 class Vision:
     def __init__(self):
@@ -80,9 +88,11 @@ class Vision:
         return rotation_vector_to_pose(rotation_vector, translation_vector)
 
     def _detect_pieces(self, frame, clean_frame, surface_to_camera):
-        boxes = self.piece_detector.predict(clean_frame, verbose=False)[0].obb.xywhr.cpu().numpy()
+        detection = self.piece_detector.predict(clean_frame, verbose=False)[0].obb
+        boxes = detection.xywhr.cpu().numpy()
+        detector_confidences = detection.conf.cpu().numpy()
         poses = [self._get_piece_pose(box, surface_to_camera) for box in boxes]
-        boxes, poses = self._remove_false_positives(boxes, poses)
+        boxes, poses, detector_confidences = self._remove_false_positives(boxes, poses, detector_confidences)
         if not boxes:
             return []
 
@@ -93,29 +103,38 @@ class Vision:
         classifications = self.piece_classifier.predict(crops, verbose=False)
 
         pieces = []
-        for classification, box, pose in zip(classifications, boxes, poses):
+        for classification, box, pose, detector_confidence in zip(classifications, boxes, poses, detector_confidences):
             piece_name = classification.names[classification.probs.top1]
+            class_confidence = float(classification.probs.top1conf)
+            kept = detector_confidence >= MIN_DETECTION_CONFIDENCE and class_confidence >= MIN_CLASS_CONFIDENCE
+            if DEBUG_DETECTIONS:
+                square = surface_to_square(pose)
+                print(f"[detect] x={pose[0, 3]:7.1f} y={pose[1, 3]:7.1f} mm  square={chess.square_name(square) if square is not None else '-':>2}  "
+                      f"detector {float(detector_confidence):.2f}  classifier {class_confidence:.2f} -> {piece_name:14s} {'kept' if kept else 'DROPPED'}")
+            if not kept:
+                continue
             piece_type = self._parse_piece_name(piece_name)
             pieces.append(DetectedPiece(type=piece_type, square=surface_to_square(pose), pose=pose))
             self._draw_piece(frame, box, surface_to_camera, pose, piece_type)
 
         return pieces
 
-    def _remove_false_positives(self, boxes, poses):
+    def _remove_false_positives(self, boxes, poses, confidences):
         surface_limit = SURFACE_TAG_SPAN / 2 + SURFACE_TAG_SIZE / 2
         tag_centres = [points[:, :2].mean(axis=0) for points in SURFACE_TAG_POINTS.values()]
         tag_clearance = PIECE_DIAMETER / 2 + SURFACE_TAG_SIZE / 2
 
-        kept_boxes, kept_poses = [], []
-        for box, pose in zip(boxes, poses):
+        kept_boxes, kept_poses, kept_confidences = [], [], []
+        for box, pose, confidence in zip(boxes, poses, confidences):
             centre = pose[:2, 3]
             outside_surface = np.any(np.abs(centre) > surface_limit)
             on_tag = any(np.linalg.norm(centre - tag_centre) < tag_clearance for tag_centre in tag_centres)
             if not outside_surface and not on_tag:
                 kept_boxes.append(box)
                 kept_poses.append(pose)
+                kept_confidences.append(confidence)
 
-        return kept_boxes, kept_poses
+        return kept_boxes, kept_poses, kept_confidences
 
     def _crop_icon(self, image, centre_x, centre_y, side_length, angle_degrees):
         transform = cv2.getRotationMatrix2D((centre_x, centre_y), angle_degrees, ICON_CROP_SIZE_PX / side_length)
