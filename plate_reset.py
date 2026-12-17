@@ -58,7 +58,8 @@ def look(vision):
 def read_labels(reader, frame, state, height):
     """Label -> ((x, y) on the paper, pixel). The piece detector also boxes the label discs, so the text is read from a
     close-up of each box: reading the whole picture at once misses labels."""
-    found = {}
+    cv2.imwrite("plate_frame.jpg", frame)          # the picture the text is read from, to check misses
+    found, discs = {}, []
     for piece in state.pieces:
         x, y = piece.pose[:2, 3]
         pixel = np.array(camera_to_pixel(state.surface_to_camera @ make_pose(np.eye(3), [x, y, PIECE_HEIGHT])))
@@ -69,11 +70,36 @@ def read_labels(reader, frame, state, height):
         if crop.size == 0:
             continue
         crop = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_CUBIC)
-        for _, text, confidence in reader.readtext(crop, allowlist="abc12", rotation_info=[90, 180, 270]):
-            label = "".join(text.lower().split())
-            if label in LABELS and confidence >= 0.4:
-                found[label] = (pixel_to_surface(pixel, state.surface_to_camera, height)[:2], pixel)
+        readings = reader.readtext(crop, allowlist="abc12", rotation_info=[90, 180, 270])
+        for turned in (crop, cv2.rotate(crop, cv2.ROTATE_180)):
+            readings += reader.recognize(cv2.cvtColor(turned, cv2.COLOR_BGR2GRAY), allowlist="abc12")
+        texts = ["".join(text.lower().split()) for _, text, confidence in readings if confidence >= 0.4]
+        xy = pixel_to_surface(pixel, state.surface_to_camera, height)[:2]
+        discs.append((xy, pixel, "".join(texts)))
+        for label in texts:
+            if label in LABELS:
+                found[label] = (xy, pixel)
+    add_other_row(found, discs)
     return found
+
+
+def add_other_row(found, discs):
+    """The letter is often missed. With two or more full labels in one row, a disc one row over that shows the other
+    row's number is the label of its column."""
+    for row, other in ((0, 1), (1, 0)):
+        known = [(LABELS[label][0], xy) for label, (xy, _) in found.items() if LABELS[label][1] == row]
+        if len(known) < 2:
+            continue
+        columns = np.array([[column, 1.0] for column, _ in known])
+        step, origin = np.linalg.lstsq(columns, np.array([xy for _, xy in known]), rcond=None)[0]
+        across = np.array([-step[1], step[0]])          # one row over; which side depends on how the board lies
+        for label, (column, label_row) in LABELS.items():
+            if label_row != other or label in found:
+                continue
+            for side in (across, -across):
+                for xy, pixel, text in discs:
+                    if str(other + 1) in text and np.linalg.norm(xy - (origin + column * step + side)) < 10.0:
+                        found[label] = (xy, pixel)
 
 
 def draw(frame, labels, paper):
