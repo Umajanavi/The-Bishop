@@ -11,7 +11,7 @@ import plate_reset
 
 # True: R puts the starting pieces on the labelled white board (a1 to c2). False: the normal game on the paper.
 PLATE_BOARD = True
-PLATE_FLOOR_HEIGHT_MM = None    # SET THIS: height of the pocket floor above the paper, in mm
+PLATE_FLOOR_HEIGHT_MM = 12      # SET THIS: height of the pocket floor above the paper, in mm
 
 chess_bot = ChessBot()
 canvas = Canvas()
@@ -49,7 +49,8 @@ def set_viewing_pose():
             commands.append(go_to_saved_cmd)
 
         canvas.set_text("Line up the board")
-        canvas.set_frame(state.frame)
+        # for the white board a clean picture is shown: the piece detector would name the labels as pieces
+        canvas.set_frame(plate_reset.capture(vision) if PLATE_BOARD else state.frame)
         canvas.set_commands(commands)
         canvas.draw()
         command = canvas.read_command()
@@ -116,8 +117,10 @@ def set_board(state, target_board, title):
         canvas.set_frame(state.frame)
         canvas.draw()
 
-def show_moves(configurations):
-    for configuration in configurations:
+def show_moves(picture, moves=()):
+    canvas.set_frame(picture)
+    canvas.draw()
+    for configuration in moves:
         canvas.set_robot_configuration(configuration, planner.camera_to_base)
         canvas.draw()
 
@@ -126,6 +129,7 @@ def reset_on_plate(state):
     if PLATE_FLOOR_HEIGHT_MM is None:
         raise RuntimeError("Set PLATE_FLOOR_HEIGHT_MM at the top of play.py first.")
     reader = plate_reset.get_reader()
+    state = state._replace(frame=plate_reset.capture(vision))
     message = "Press R to put the pieces on the white board"
 
     while True:

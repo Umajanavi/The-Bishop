@@ -138,24 +138,32 @@ def locate_pockets(labels):
 
 
 def reset(planner, vision, reader, floor_height, show):
-    """Fills every pocket whose label is visible. show() runs a transfer. Returns the state and a message."""
-    tried = set()
+    """Fills every pocket whose label is visible. show(picture, moves) updates the window and runs a transfer.
+    Returns the state and a message."""
+    tried, pockets = set(), {}
     while True:
         planner.look_at_board()
         frame, state = look(vision)
+        show(frame)          # the new picture, shown while the labels are read
         found = read_labels(reader, frame, state, floor_height)
         labels = {label: xy for label, (xy, _) in found.items()}
         print("[plate] labels visible:", ", ".join(sorted(labels)) or "none")
         waiting = [name for name in LABELS if name in labels and name not in tried]
+        if waiting:
+            pockets = locate_pockets(labels)
+
+        # piece names are shown for the pieces on the paper only, never for what is on the board
+        board = [*labels.values(), *pockets.values()]
+        paper = [(piece, camera_to_pixel(state.surface_to_camera @ piece.pose)) for piece in state.pieces
+                 if board and min(np.linalg.norm(piece.pose[:2, 3] - xy) for xy in board) > 2 * ON_BOARD_MM]
+        picture = draw(frame, found, paper)
+        show(picture)
         if not waiting:
-            paper = [(piece, camera_to_pixel(state.surface_to_camera @ piece.pose)) for piece in state.pieces
-                     if labels and min(np.linalg.norm(piece.pose[:2, 3] - xy) for xy in labels.values()) > 2 * ON_BOARD_MM]
             message = f"Still empty: {', '.join(sorted(labels))}" if labels else "Done"
-            return state._replace(frame=draw(frame, found, paper)), message
+            return state._replace(frame=picture), message
 
         name = waiting[0]
         tried.add(name)
-        pockets = locate_pockets(labels)
         wanted = chess.Board().piece_at(chess.parse_square(name))
         candidates = [
             piece for piece in state.pieces
@@ -167,4 +175,4 @@ def reset(planner, vision, reader, floor_height, show):
 
         piece = min(candidates, key=lambda piece: np.linalg.norm(piece.pose[:2, 3] - pockets[name]))
         target = np.array([*pockets[name], floor_height])
-        show(planner.make_transfer(state, Transfer(piece=piece, square=target)))
+        show(picture, planner.make_transfer(state, Transfer(piece=piece, square=target)))
