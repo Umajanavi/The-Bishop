@@ -5,10 +5,11 @@ board. The first run needs most labels visible (start with the pockets empty); a
 remembered in plate_fit.json, because pieces cover the labels.
 """
 import json, os
-import chess
+import chess, cv2
 import numpy as np
 from src.motion_planner import MotionPlanner
-from src.transforms import pixel_to_surface
+from config import PIECE_HEIGHT
+from src.transforms import camera_to_pixel, make_pose, pixel_to_surface
 from src.types import Transfer
 
 LABELS = {"a1": (0, 0), "b1": (1, 0), "c1": (2, 0), "a2": (0, 1), "b2": (1, 1), "c2": (2, 1)}   # column, row
@@ -34,20 +35,56 @@ def get_reader():
     return easyocr.Reader(["en"], gpu=False)
 
 
-def read_labels(reader, vision, surface_to_camera, height):
-    """Label -> (x, y) on the paper for every label visible in three camera pictures."""
-    seen = {}
-    for _ in range(3):
-        vision.capture.grab()
-        successful, frame = vision.capture.read()
-        if not successful:
-            raise PlateError("Couldn't capture image")
-        for corners, text, confidence in reader.readtext(frame, allowlist="abc12", rotation_info=[90, 180, 270]):
+def capture(vision):
+    vision.capture.grab()
+    successful, frame = vision.capture.read()
+    if not successful:
+        raise PlateError("Couldn't capture image")
+    return frame
+
+
+def look(vision):
+    """A clean camera picture and the detected state. A tag can be missed in a single picture, so several are tried."""
+    for _ in range(10):
+        clean = capture(vision)
+        state = vision.detect_state(chess.Board())
+        if state.surface_to_camera is not None:
+            return clean, state
+    cv2.imwrite("plate_frame.jpg", clean)
+    seen = sorted(int(tag) for tag in vision._detect_tags(clean.copy()))
+    raise PlateError(f"AprilTags seen: {seen}, all of 0-3 are needed (picture saved as plate_frame.jpg).")
+
+
+def read_labels(reader, frame, state, height):
+    """Label -> ((x, y) on the paper, pixel). The piece detector also boxes the label discs, so the text is read from a
+    close-up of each box: reading the whole picture at once misses labels."""
+    found = {}
+    for piece in state.pieces:
+        x, y = piece.pose[:2, 3]
+        pixel = np.array(camera_to_pixel(state.surface_to_camera @ make_pose(np.eye(3), [x, y, PIECE_HEIGHT])))
+        edge = camera_to_pixel(state.surface_to_camera @ make_pose(np.eye(3), [x + 18.0, y, PIECE_HEIGHT]))
+        half = int(np.linalg.norm(pixel - edge))
+        left, top = np.maximum(pixel - half, 0)
+        crop = frame[top:pixel[1] + half, left:pixel[0] + half]
+        if crop.size == 0:
+            continue
+        crop = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_CUBIC)
+        for _, text, confidence in reader.readtext(crop, allowlist="abc12", rotation_info=[90, 180, 270]):
             label = "".join(text.lower().split())
             if label in LABELS and confidence >= 0.4:
-                pixel = np.mean(corners, axis=0)
-                seen.setdefault(label, []).append(pixel_to_surface(pixel, surface_to_camera, height)[:2])
-    return {label: np.median(points, axis=0) for label, points in seen.items()}
+                found[label] = (pixel_to_surface(pixel, state.surface_to_camera, height)[:2], pixel)
+    return found
+
+
+def draw(frame, labels, paper):
+    """The picture shown in the window: the labels read and the pieces on the paper (no piece names on the labels)."""
+    picture = frame.copy()
+    for label, (_, pixel) in labels.items():
+        cv2.putText(picture, label, (int(pixel[0]) - 10, int(pixel[1]) - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 200, 0), 2)
+    for piece, pixel in paper:
+        name = f"{'w' if piece.type.color else 'b'}.{chess.piece_name(piece.type.piece_type)}"
+        cv2.putText(picture, name, pixel, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 1)
+    return picture
 
 
 def locate_pockets(labels):
@@ -79,15 +116,16 @@ def reset(planner, vision, reader, floor_height, show):
     tried = set()
     while True:
         planner.look_at_board()
-        state = vision.detect_state(chess.Board())
-        if state.surface_to_camera is None:
-            raise PlateError("The four AprilTags are not all visible.")
-
-        labels = read_labels(reader, vision, state.surface_to_camera, floor_height)
+        frame, state = look(vision)
+        found = read_labels(reader, frame, state, floor_height)
+        labels = {label: xy for label, (xy, _) in found.items()}
         print("[plate] labels visible:", ", ".join(sorted(labels)) or "none")
         waiting = [name for name in LABELS if name in labels and name not in tried]
         if not waiting:
-            return state, f"Still empty: {', '.join(sorted(labels))}" if labels else "Done"
+            paper = [(piece, camera_to_pixel(state.surface_to_camera @ piece.pose)) for piece in state.pieces
+                     if labels and min(np.linalg.norm(piece.pose[:2, 3] - xy) for xy in labels.values()) > 2 * ON_BOARD_MM]
+            message = f"Still empty: {', '.join(sorted(labels))}" if labels else "Done"
+            return state._replace(frame=draw(frame, found, paper)), message
 
         name = waiting[0]
         tried.add(name)
