@@ -1,6 +1,7 @@
 __pycache__/
 **/dataset/*
 venv/
+ref/
 .DS_Store
 *.pdf
 *.png

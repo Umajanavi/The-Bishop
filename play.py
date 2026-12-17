@@ -7,6 +7,11 @@ from src.motion_planner import *
 from src.vision import *
 from src.types import *
 from src.board import *
+import plate_reset
+
+# True: R puts the starting pieces on the labelled white board (a1 to c2). False: the normal game on the paper.
+PLATE_BOARD = True
+PLATE_FLOOR_HEIGHT_MM = None    # SET THIS: height of the pocket floor above the paper, in mm
 
 chess_bot = ChessBot()
 canvas = Canvas()
@@ -27,7 +32,7 @@ def wait_for_retry(error):
 robot = FrankaEmika(wait_for_retry)
 from record_poses import start_background
 start_background(robot._read_joints)
-planner = MotionPlanner(robot)
+planner = plate_reset.PlateMotionPlanner(robot)    # the normal planner, which can also place on a pocket
 vision = Vision()
 
 
@@ -113,6 +118,35 @@ def set_board(state, target_board, title):
         canvas.set_frame(state.frame)
         canvas.draw()
 
+def show_moves(configurations):
+    for configuration in configurations:
+        canvas.set_robot_configuration(configuration, planner.camera_to_base)
+        canvas.draw()
+
+
+def reset_on_plate(state):
+    if PLATE_FLOOR_HEIGHT_MM is None:
+        raise RuntimeError("Set PLATE_FLOOR_HEIGHT_MM at the top of play.py first.")
+    reader = plate_reset.get_reader()
+    message = "Press R to put the pieces on the white board"
+
+    while True:
+        canvas.set_text(message)
+        canvas.set_frame(state.frame)
+        canvas.set_commands([result_cmd])
+        canvas.draw()
+        canvas.wait_for_command()
+        canvas.set_text("Resetting the board")
+        canvas.set_commands([])
+        canvas.draw()
+
+        try:
+            state, message = plate_reset.reset(planner, vision, reader, PLATE_FLOOR_HEIGHT_MM, show_moves)
+        except plate_reset.PlateError as error:
+            message = str(error)
+        print(f"[plate] {message}")
+
+
 def get_outcome_message(board: chess.Board):
     outcome = board.outcome(claim_draw=True)
 
@@ -163,6 +197,8 @@ def take_turns(state):
 if __name__ == "__main__":
     try:
         state = set_viewing_pose()
+        if PLATE_BOARD:
+            reset_on_plate(state)
         state = get_state(chess.Board(), is_setup=True)
 
         while True:
