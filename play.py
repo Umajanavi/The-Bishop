@@ -49,8 +49,7 @@ def set_viewing_pose():
             commands.append(go_to_saved_cmd)
 
         canvas.set_text("Line up the board")
-        # for the white board a clean picture is shown: the piece detector would name the labels as pieces
-        canvas.set_frame(plate_reset.capture(vision) if PLATE_BOARD else state.frame)
+        canvas.set_frame(state.frame)
         canvas.set_commands(commands)
         canvas.draw()
         command = canvas.read_command()
@@ -129,7 +128,6 @@ def reset_on_plate(state):
     if PLATE_FLOOR_HEIGHT_MM is None:
         raise RuntimeError("Set PLATE_FLOOR_HEIGHT_MM at the top of play.py first.")
     reader = plate_reset.get_reader()
-    state = state._replace(frame=plate_reset.capture(vision))
     message = "Press R to put the pieces on the white board"
 
     while True:

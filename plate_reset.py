@@ -55,9 +55,10 @@ def look(vision):
     raise PlateError(f"AprilTags seen: {seen}, all of 0-3 are needed (picture saved as plate_frame.jpg).")
 
 
-def read_labels(reader, frame, state, height):
+def read_labels(reader, frame, state, height, spots=()):
     """Label -> ((x, y) on the paper, pixel). The piece detector also boxes the label discs, so the text is read from a
-    close-up of each box: reading the whole picture at once misses labels."""
+    close-up of each box: reading the whole picture at once misses labels. Reading is slow, so when the pocket
+    positions (spots) are already known, only the boxes on them are read."""
     cv2.imwrite("plate_frame.jpg", frame)          # the picture the text is read from, to check misses
     found, discs = {}, []
     for piece in state.pieces:
@@ -67,14 +68,14 @@ def read_labels(reader, frame, state, height):
         half = int(np.linalg.norm(pixel - edge))
         left, top = np.maximum(pixel - half, 0)
         crop = frame[top:pixel[1] + half, left:pixel[0] + half]
-        if crop.size == 0:
+        xy = pixel_to_surface(pixel, state.surface_to_camera, height)[:2]
+        if crop.size == 0 or (spots and min(np.linalg.norm(xy - spot) for spot in spots) > ON_BOARD_MM):
             continue
         crop = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_CUBIC)
         readings = reader.readtext(crop, allowlist="abc12", rotation_info=[90, 180, 270])
         for turned in (crop, cv2.rotate(crop, cv2.ROTATE_180)):
             readings += reader.recognize(cv2.cvtColor(turned, cv2.COLOR_BGR2GRAY), allowlist="abc12")
         texts = ["".join(text.lower().split()) for _, text, confidence in readings if confidence >= 0.4]
-        xy = pixel_to_surface(pixel, state.surface_to_camera, height)[:2]
         discs.append((xy, pixel, "".join(texts)))
         for label in texts:
             if label in LABELS:
@@ -102,14 +103,15 @@ def add_other_row(found, discs):
                         found[label] = (xy, pixel)
 
 
-def draw(frame, labels, paper):
-    """The picture shown in the window: the labels read and the pieces on the paper (no piece names on the labels)."""
-    picture = frame.copy()
-    for label, (_, pixel) in labels.items():
-        cv2.putText(picture, label, (int(pixel[0]) - 10, int(pixel[1]) - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 200, 0), 2)
-    for piece, pixel in paper:
-        name = f"{'w' if piece.type.color else 'b'}.{chess.piece_name(piece.type.piece_type)}"
-        cv2.putText(picture, name, pixel, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 1)
+def draw(annotated, clean, labels):
+    """The game's usual picture, except that each label read on the white board shows its name instead of a piece."""
+    picture = annotated.copy()
+    pixels = {label: (int(pixel[0]), int(pixel[1])) for label, (_, pixel) in labels.items()}
+    for x, y in pixels.values():          # remove the detector's box and piece name from the label
+        area = (slice(max(y - 30, 0), y + 30), slice(max(x - 30, 0), x + 80))
+        picture[area] = clean[area]
+    for label, (x, y) in pixels.items():
+        cv2.putText(picture, label, (x - 10, y - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 200, 0), 2)
     return picture
 
 
@@ -144,19 +146,11 @@ def reset(planner, vision, reader, floor_height, show):
     while True:
         planner.look_at_board()
         frame, state = look(vision)
-        show(frame)          # the new picture, shown while the labels are read
-        found = read_labels(reader, frame, state, floor_height)
+        found = read_labels(reader, frame, state, floor_height, list(pockets.values()))
         labels = {label: xy for label, (xy, _) in found.items()}
         print("[plate] labels visible:", ", ".join(sorted(labels)) or "none")
         waiting = [name for name in LABELS if name in labels and name not in tried]
-        if waiting:
-            pockets = locate_pockets(labels)
-
-        # piece names are shown for the pieces on the paper only, never for what is on the board
-        board = [*labels.values(), *pockets.values()]
-        paper = [(piece, camera_to_pixel(state.surface_to_camera @ piece.pose)) for piece in state.pieces
-                 if board and min(np.linalg.norm(piece.pose[:2, 3] - xy) for xy in board) > 2 * ON_BOARD_MM]
-        picture = draw(frame, found, paper)
+        picture = draw(state.frame, frame, found)
         show(picture)
         if not waiting:
             message = f"Still empty: {', '.join(sorted(labels))}" if labels else "Done"
@@ -164,6 +158,7 @@ def reset(planner, vision, reader, floor_height, show):
 
         name = waiting[0]
         tried.add(name)
+        pockets = locate_pockets(labels)
         wanted = chess.Board().piece_at(chess.parse_square(name))
         candidates = [
             piece for piece in state.pieces
